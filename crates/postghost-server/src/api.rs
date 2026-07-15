@@ -1,17 +1,23 @@
+use std::sync::Arc;
+
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     response::Json,
     routing::{get, post},
     Router,
 };
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use uuid::Uuid;
 
 use crate::config::ServerConfig;
 use crate::iris::IrisClient;
+use crate::storage::{ContentSummary, SqliteStorage};
 
 pub struct AppState {
+    pub storage: SqliteStorage,
     pub iris_client: IrisClient,
     pub config: ServerConfig,
 }
@@ -21,72 +27,226 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/content", get(list_content).post(create_content))
-        .route("/api/v1/content/:id", get(get_content))
+        .route("/api/v1/content/:id", get(get_content).delete(delete_content))
         .route("/api/v1/content/:id/variants", post(create_variant))
         .route("/api/v1/schedule", get(list_schedule).post(create_schedule))
         .route("/api/v1/publish/:id", post(publish_content))
         .with_state(state)
 }
 
-async fn health(State(_state): State<Arc<AppState>>) -> Json<Value> {
+// --- Health ---
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let iris_ok = state.iris_client.health().await.unwrap_or(false);
     Json(json!({
         "status": "ok",
         "service": "postghost",
         "version": env!("CARGO_PKG_VERSION"),
+        "iris_connected": iris_ok,
     }))
 }
 
-async fn list_content(State(_state): State<Arc<AppState>>) -> Json<Value> {
-    Json(json!({ "content": [] }))
+// --- Content CRUD ---
+
+#[derive(Debug, Deserialize)]
+pub struct CreateContentRequest {
+    pub title: String,
+    pub body: String,
+    #[serde(default = "default_format")]
+    pub format: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn default_format() -> String {
+    "markdown".to_string()
 }
 
 async fn create_content(
-    State(_state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    Ok(Json(json!({
-        "id": uuid::Uuid::new_v4(),
-        "received": body,
-    })))
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateContentRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let now = Utc::now();
+    let id = Uuid::new_v4();
+    let content = postghost::Content {
+        id,
+        title: req.title,
+        body: req.body,
+        format: serde_json::from_str(&format!("\"{}\"", req.format))
+            .unwrap_or(postghost::ContentFormat::Markdown),
+        tags: req.tags,
+        created_at: now,
+        updated_at: now,
+        variants: vec![],
+    };
+    state
+        .storage
+        .save_content(&content)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "title": content.title,
+            "created_at": content.created_at.to_rfc3339(),
+        })),
+    ))
+}
+
+async fn list_content(State(state): State<Arc<AppState>>) -> Result<Json<Value>, (StatusCode, String)> {
+    let items: Vec<ContentSummary> = state
+        .storage
+        .list_content()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "content": items })))
 }
 
 async fn get_content(
-    State(_state): State<Arc<AppState>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-) -> Json<Value> {
-    Json(json!({ "id": id, "message": "not found" }))
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let content = state
+        .storage
+        .get_content(uuid)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match content {
+        Some(c) => Ok(Json(serde_json::to_value(&c).unwrap_or_default())),
+        None => Err((StatusCode::NOT_FOUND, "Content not found".to_string())),
+    }
+}
+
+async fn delete_content(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let uuid = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state
+        .storage
+        .delete_content(uuid)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// --- Variants ---
+
+#[derive(Debug, Deserialize)]
+pub struct CreateVariantRequest {
+    pub platform: String,
+    pub formatted_text: String,
+    #[serde(default)]
+    pub metadata: Value,
 }
 
 async fn create_variant(
-    State(_state): State<Arc<AppState>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    Ok(Json(json!({
-        "content_id": id,
-        "variant": body,
-    })))
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateVariantRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let content_id = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let platform: postghost::Platform =
+        serde_json::from_str(&format!("\"{}\"", req.platform)).unwrap_or_default();
+    let variant = postghost::PlatformVariant {
+        platform: platform.clone(),
+        formatted_text: req.formatted_text,
+        metadata: req.metadata,
+        formatted_at: Utc::now(),
+    };
+    state
+        .storage
+        .add_variant(content_id, &variant)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "content_id": content_id,
+            "platform": serde_json::to_string(&platform).unwrap_or_default(),
+            "formatted_at": variant.formatted_at.to_rfc3339(),
+        })),
+    ))
 }
 
-async fn list_schedule(State(_state): State<Arc<AppState>>) -> Json<Value> {
-    Json(json!({ "scheduled": [] }))
+// --- Scheduling ---
+
+#[derive(Debug, Deserialize)]
+pub struct CreateScheduleRequest {
+    pub content_id: String,
+    pub platform: String,
+    pub scheduled_for: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScheduleResponse {
+    pub id: String,
+    pub content_id: String,
+    pub platform: String,
+    pub scheduled_for: String,
+    pub status: String,
+    pub created_at: String,
 }
 
 async fn create_schedule(
-    State(_state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    Ok(Json(json!({
-        "id": uuid::Uuid::new_v4(),
-        "schedule": body,
-    })))
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateScheduleRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let content_id = Uuid::parse_str(&req.content_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let scheduled_for = chrono::DateTime::parse_from_rfc3339(&req.scheduled_for)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        .with_timezone(&Utc);
+    let platform: postghost::Platform =
+        serde_json::from_str(&format!("\"{}\"", req.platform)).unwrap_or_default();
+    let now = Utc::now();
+    let schedule = postghost::Schedule {
+        id: Uuid::new_v4(),
+        content_id,
+        platform,
+        scheduled_for,
+        status: postghost::ScheduleStatus::Pending,
+        created_at: now,
+    };
+    state
+        .storage
+        .save_schedule(&schedule)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": schedule.id,
+            "content_id": schedule.content_id,
+            "platform": serde_json::to_string(&schedule.platform).unwrap_or_default(),
+            "scheduled_for": schedule.scheduled_for.to_rfc3339(),
+            "status": "pending",
+            "created_at": schedule.created_at.to_rfc3339(),
+        })),
+    ))
 }
+
+async fn list_schedule(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let pending = state
+        .storage
+        .list_pending_schedules()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "scheduled": pending })))
+}
+
+// --- Publishing via Iris ---
 
 async fn publish_content(
     State(state): State<Arc<AppState>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
+    Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    match state.iris_client.send_message(&id, "").await {
+    let content_id = Uuid::parse_str(&id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let content = state
+        .storage
+        .get_content(content_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Content not found".to_string()))?;
+
+    match state.iris_client.send_message(&id, &content.body).await {
         Ok(resp) => Ok(Json(json!({
             "content_id": id,
             "status": "published",

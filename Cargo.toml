@@ -45,6 +45,9 @@ thiserror = "2"
 # Config
 config = "0.14"
 
+# Database
+rusqlite = { version = "0.32", features = ["bundled"] }
+
 # Internal crates
 postghost = { path = "crates/postghost" }
 postghost-server = { path = "crates/postghost-server" }

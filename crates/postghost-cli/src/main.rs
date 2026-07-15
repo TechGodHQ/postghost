@@ -1,20 +1,31 @@
 use anyhow::Result;
 use clap::Parser;
+use serde_json::json;
 
 mod cli;
 
 use cli::{Cli, Commands};
+
+fn server_url(args: &Cli) -> String {
+    args.url
+        .as_deref()
+        .unwrap_or("http://localhost:8092")
+        .trim_end_matches('/')
+        .to_string()
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
 
     let args = Cli::parse();
+    let base = server_url(&args);
+    let client = reqwest::Client::new();
 
     match args.command {
         Commands::Serve { host, port } => {
@@ -23,6 +34,7 @@ async fn main() -> Result<()> {
             config.port = port;
             postghost_server::run(config).await?;
         }
+
         Commands::Draft {
             title,
             body,
@@ -36,30 +48,106 @@ async fn main() -> Result<()> {
             } else {
                 body.unwrap_or_default()
             };
-            println!("Draft: {} — {} chars", title, content_body.len());
+            let resp = client
+                .post(format!("{}/api/v1/content", base))
+                .json(&json!({
+                    "title": title,
+                    "body": content_body,
+                }))
+                .send()
+                .await?;
+            if resp.status().is_success() {
+                let body: serde_json::Value = resp.json().await?;
+                println!("Created content: {}", serde_json::to_string_pretty(&body)?);
+            } else {
+                eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+            }
         }
+
         Commands::Format { id, platform } => {
-            println!("Formatting {} for {}", id, platform);
+            let resp = client
+                .post(format!("{}/api/v1/content/{}/variants", base, id))
+                .json(&json!({
+                    "platform": platform,
+                    "formatted_text": "",
+                    "metadata": {},
+                }))
+                .send()
+                .await?;
+            if resp.status().is_success() {
+                let body: serde_json::Value = resp.json().await?;
+                println!("Variant: {}", serde_json::to_string_pretty(&body)?);
+            } else {
+                eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+            }
         }
-        Commands::Schedule { id, platform, at } => {
-            println!("Scheduling {} → {} at {}", id, platform, at);
+
+        Commands::Schedule {
+            id,
+            platform,
+            at,
+        } => {
+            let resp = client
+                .post(format!("{}/api/v1/schedule", base))
+                .json(&json!({
+                    "content_id": id,
+                    "platform": platform,
+                    "scheduled_for": at,
+                }))
+                .send()
+                .await?;
+            if resp.status().is_success() {
+                let body: serde_json::Value = resp.json().await?;
+                println!("Scheduled: {}", serde_json::to_string_pretty(&body)?);
+            } else {
+                eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+            }
         }
+
         Commands::Publish { id } => {
-            let url = args.url.as_deref().unwrap_or("http://localhost:8092");
-            println!("Publishing {} via {}", id, url);
-            // TODO: call server API
+            let resp = client
+                .post(format!("{}/api/v1/publish/{}", base, id))
+                .send()
+                .await?;
+            if resp.status().is_success() {
+                let body: serde_json::Value = resp.json().await?;
+                println!("Published: {}", serde_json::to_string_pretty(&body)?);
+            } else {
+                eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+            }
         }
-        Commands::List { state } => {
-            let filter = state.unwrap_or_else(|| "all".to_string());
-            println!("Content list (filter: {})", filter);
+
+        Commands::List { state: _ } => {
+            let resp = client
+                .get(format!("{}/api/v1/content", base))
+                .send()
+                .await?;
+            if resp.status().is_success() {
+                let body: serde_json::Value = resp.json().await?;
+                if let Some(items) = body.get("content").and_then(|c| c.as_array()) {
+                    if items.is_empty() {
+                        println!("No content yet.");
+                    } else {
+                        for item in items {
+                            println!(
+                                "{}  {}  [{}]",
+                                item.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                                item.get("title").and_then(|v| v.as_str()).unwrap_or("?"),
+                                item.get("workflow_state")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("?"),
+                            );
+                        }
+                    }
+                }
+            } else {
+                eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+            }
         }
+
         Commands::Doctor => {
-            println!(
-                "postghost {} — checking server...",
-                env!("CARGO_PKG_VERSION")
-            );
-            let url = args.url.as_deref().unwrap_or("http://localhost:8092");
-            match reqwest::get(format!("{}/health", url)).await {
+            println!("postghost {} — checking server...", env!("CARGO_PKG_VERSION"));
+            match client.get(format!("{}/health", base)).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let body: serde_json::Value = resp.json().await?;
                     println!("Server: OK");
