@@ -1,0 +1,15 @@
+# Gitleaks config — PostGhost
+# https://github.com/gitleaks/gitleaks
+
+title = "PostGhost Secret Scanning"
+
+[extend]
+useDefault = true
+
+[allowlist]
+  paths = [
+    '''\.gitignore''',
+    '''AGENTS\.md''',
+    '''README\.md''',
+    '''lefthook\.yml''',
+  ]

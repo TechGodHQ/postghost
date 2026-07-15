@@ -1,0 +1,17 @@
+# Lefthook config — PostGhost
+# https://github.com/evilmartians/lefthook
+
+pre-commit:
+  commands:
+    gitleaks:
+      tags: security
+      run: gitleaks protect --verbose --staged
+
+    cargo-fmt:
+      tags: rust
+      glob: "*.rs"
+      run: cargo fmt --all -- --check
+
+    prevent-plaintext-secrets:
+      tags: security
+      run: scripts/prevent-plaintext-secrets.sh

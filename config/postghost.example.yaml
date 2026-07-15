@@ -1,0 +1,8 @@
+host: "0.0.0.0"
+port: 8092
+
+# Iris HTTP API URL — PostGhost publishes via Iris
+iris_url: "http://localhost:8090"
+
+# Local storage
+database_url: "postghost.db"

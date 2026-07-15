@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/postghost",
+    "crates/postghost-server",
+    "crates/postghost-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/TechGodHQ/postghost"
+homepage = "https://github.com/TechGodHQ/postghost"
+
+[workspace.dependencies]
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Async
+tokio = { version = "1", features = ["full"] }
+
+# HTTP server
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+
+# HTTP client (for Iris API calls)
+reqwest = { version = "0.12", features = ["json"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Config
+config = "0.14"
+
+# Internal crates
+postghost = { path = "crates/postghost" }
+postghost-server = { path = "crates/postghost-server" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

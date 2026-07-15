@@ -1,0 +1,24 @@
+[package]
+name = "postghost-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP server for PostGhost — REST API for content management and publishing"
+
+[dependencies]
+postghost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+config.workspace = true
+chrono.workspace = true
+uuid.workspace = true
