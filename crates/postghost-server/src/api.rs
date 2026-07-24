@@ -4,7 +4,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::Json,
-    routing::{get, post},
+    routing::{get, patch, post},
     Router,
 };
 use chrono::Utc;
@@ -32,6 +32,10 @@ pub fn build_router(state: AppState) -> Router {
             get(get_content).delete(delete_content),
         )
         .route("/api/v1/content/:id/variants", post(create_variant))
+        .route(
+            "/api/v1/content/:id/state",
+            patch(transition_workflow_state),
+        )
         .route("/api/v1/schedule", get(list_schedule).post(create_schedule))
         .route("/api/v1/publish/:id", post(publish_content))
         .with_state(state)
@@ -131,6 +135,46 @@ async fn delete_content(
         .delete_content(uuid)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// --- Workflow state transitions ---
+
+#[derive(Debug, Deserialize)]
+pub struct TransitionStateRequest {
+    pub transition: postghost::WorkflowTransition,
+}
+
+/// Transition the workflow state of a content item.
+///
+/// Validates the transition using `WorkflowTransition::apply()`.
+/// Returns 422 for invalid transitions, 404 if content not found.
+async fn transition_workflow_state(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<TransitionStateRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let content_id = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    // Atomically read-validate-write under a single storage lock.
+    match state
+        .storage
+        .apply_workflow_transition(content_id, req.transition)
+    {
+        Ok(Some((prev, new))) => Ok(Json(json!({
+            "content_id": content_id,
+            "previous_state": prev,
+            "new_state": new,
+        }))),
+        Ok(None) => Err((StatusCode::NOT_FOUND, "Content not found".to_string())),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("invalid transition") {
+                Err((StatusCode::UNPROCESSABLE_ENTITY, msg))
+            } else {
+                Err((StatusCode::INTERNAL_SERVER_ERROR, msg))
+            }
+        }
+    }
 }
 
 // --- Variants ---

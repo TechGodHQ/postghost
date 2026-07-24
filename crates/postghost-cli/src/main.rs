@@ -113,6 +113,23 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::State { id, transition } => {
+            let resp = client
+                .patch(format!("{}/api/v1/content/{}/state", base, id))
+                .json(&json!({ "transition": transition }))
+                .send()
+                .await?;
+            if resp.status().is_success() {
+                let body: serde_json::Value = resp.json().await?;
+                println!(
+                    "State transitioned: {}",
+                    serde_json::to_string_pretty(&body)?
+                );
+            } else {
+                eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+            }
+        }
+
         Commands::List { state: _ } => {
             let resp = client
                 .get(format!("{}/api/v1/content", base))
