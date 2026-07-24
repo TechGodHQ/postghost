@@ -82,11 +82,7 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Schedule {
-            id,
-            platform,
-            at,
-        } => {
+        Commands::Schedule { id, platform, at } => {
             let resp = client
                 .post(format!("{}/api/v1/schedule", base))
                 .json(&json!({
@@ -146,7 +142,10 @@ async fn main() -> Result<()> {
         }
 
         Commands::Doctor => {
-            println!("postghost {} — checking server...", env!("CARGO_PKG_VERSION"));
+            println!(
+                "postghost {} — checking server...",
+                env!("CARGO_PKG_VERSION")
+            );
             match client.get(format!("{}/health", base)).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let body: serde_json::Value = resp.json().await?;

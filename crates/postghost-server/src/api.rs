@@ -27,7 +27,10 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/content", get(list_content).post(create_content))
-        .route("/api/v1/content/:id", get(get_content).delete(delete_content))
+        .route(
+            "/api/v1/content/:id",
+            get(get_content).delete(delete_content),
+        )
         .route("/api/v1/content/:id/variants", post(create_variant))
         .route("/api/v1/schedule", get(list_schedule).post(create_schedule))
         .route("/api/v1/publish/:id", post(publish_content))
@@ -93,7 +96,9 @@ async fn create_content(
     ))
 }
 
-async fn list_content(State(state): State<Arc<AppState>>) -> Result<Json<Value>, (StatusCode, String)> {
+async fn list_content(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
     let items: Vec<ContentSummary> = state
         .storage
         .list_content()
@@ -189,8 +194,8 @@ async fn create_schedule(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateScheduleRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
-    let content_id = Uuid::parse_str(&req.content_id)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let content_id =
+        Uuid::parse_str(&req.content_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let scheduled_for = chrono::DateTime::parse_from_rfc3339(&req.scheduled_for)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
         .with_timezone(&Utc);
@@ -238,8 +243,7 @@ async fn publish_content(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let content_id = Uuid::parse_str(&id)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let content_id = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let content = state
         .storage
         .get_content(content_id)

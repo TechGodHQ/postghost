@@ -34,6 +34,36 @@ impl Platform {
     pub fn supports_threads(&self) -> bool {
         matches!(self, Platform::Twitter | Platform::Other(_))
     }
+
+    /// Canonical string key for database storage.
+    /// Unit variants use their serde name (e.g. `"twitter"`).
+    /// `Other` uses `"other:<value>"` so the payload survives round-trip.
+    pub fn to_db_key(&self) -> String {
+        match self {
+            Platform::Twitter => "twitter".to_string(),
+            Platform::LinkedIn => "linked_in".to_string(),
+            Platform::Instagram => "instagram".to_string(),
+            Platform::Blog => "blog".to_string(),
+            Platform::Other(name) => format!("other:{}", name),
+        }
+    }
+
+    /// Parse a database key back into a Platform.
+    pub fn from_db_key(s: &str) -> Self {
+        match s {
+            "twitter" => Platform::Twitter,
+            "linked_in" => Platform::LinkedIn,
+            "instagram" => Platform::Instagram,
+            "blog" => Platform::Blog,
+            other => {
+                if let Some(name) = other.strip_prefix("other:") {
+                    Platform::Other(name.to_string())
+                } else {
+                    Platform::Other(other.to_string())
+                }
+            }
+        }
+    }
 }
 
 /// Specification for how content should be formatted for a platform.
