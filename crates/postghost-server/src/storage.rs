@@ -3,7 +3,8 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use postghost::{
-    Content, ContentId, Platform, PlatformVariant, Schedule, WorkflowState, WorkflowTransition,
+    Content, ContentId, Platform, PlatformVariant, Schedule, ScheduleStatus, WorkflowState,
+    WorkflowTransition,
 };
 use rusqlite::Connection;
 use uuid::Uuid;
@@ -307,6 +308,76 @@ impl SqliteStorage {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
+    }
+
+    /// Transition a schedule's status.
+    /// Returns `Ok(true)` if the row was updated, `Ok(false)` if the ID doesn't exist.
+    pub fn update_schedule_status(&self, id: &str, status: ScheduleStatus) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE schedules SET status = ?1 WHERE id = ?2",
+            rusqlite::params![enum_to_str(&status)?, id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Atomically claim a pending schedule for processing by transitioning it
+    /// to `InProgress` — but ONLY if its current status is `pending`.
+    ///
+    /// Returns `Ok(true)` if this caller won the claim (the schedule was
+    /// pending and is now in_progress), `Ok(false)` if it was already claimed
+    /// by another poll cycle or is in a terminal state.
+    ///
+    /// This prevents double-publishing when two scheduler instances or poll
+    /// cycles race on the same schedule.
+    pub fn claim_schedule(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE schedules SET status = ?1 WHERE id = ?2 AND status = 'pending'",
+            rusqlite::params![enum_to_str(&ScheduleStatus::InProgress)?, id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Read the current status of a schedule by ID.
+    /// Returns `Ok(None)` if the schedule doesn't exist.
+    pub fn get_schedule_status(&self, id: &str) -> Result<Option<ScheduleStatus>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT status FROM schedules WHERE id = ?1")?;
+        let mut rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+        match rows.next() {
+            Some(s) => Ok(Some(str_to_enum(&s?)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Test-only helper: insert a schedule row that references a non-existent
+    /// content_id, bypassing the FK constraint. Used to test scheduler
+    /// robustness when content is removed out-of-band.
+    #[cfg(test)]
+    pub(crate) fn insert_schedule_raw_for_test(
+        &self,
+        schedule_id: &str,
+        content_id: &str,
+        platform: &str,
+        scheduled_for_rfc3339: &str,
+        created_at_rfc3339: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+        conn.execute(
+            "INSERT INTO schedules (id, content_id, platform, scheduled_for, status, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+            rusqlite::params![
+                schedule_id,
+                content_id,
+                platform,
+                scheduled_for_rfc3339,
+                created_at_rfc3339,
+            ],
+        )?;
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        Ok(())
     }
 }
 

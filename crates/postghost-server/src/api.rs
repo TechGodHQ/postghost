@@ -23,7 +23,12 @@ pub struct AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let state = Arc::new(state);
+    build_router_from_arc(Arc::new(state))
+}
+
+/// Build a router from an already-Arc'd state. Used when the server shares
+/// the state with the background scheduler task.
+pub fn build_router_from_arc(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/content", get(list_content).post(create_content))
