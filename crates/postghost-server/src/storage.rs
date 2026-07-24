@@ -2,7 +2,9 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use postghost::{Content, ContentId, Platform, PlatformVariant, Schedule, WorkflowState};
+use postghost::{
+    Content, ContentId, Platform, PlatformVariant, Schedule, WorkflowState, WorkflowTransition,
+};
 use rusqlite::Connection;
 use uuid::Uuid;
 
@@ -88,7 +90,7 @@ impl SqliteStorage {
                 content.body,
                 enum_to_str(&content.format)?,
                 serde_json::to_string(&content.tags)?,
-                enum_to_str(&content.variants.first().map(|_| WorkflowState::Draft).unwrap_or_default())?,
+                enum_to_str(&WorkflowState::Draft)?,
                 content.created_at.to_rfc3339(),
                 content.updated_at.to_rfc3339(),
             ],
@@ -175,6 +177,82 @@ impl SqliteStorage {
                 )
                 .collect()
         })
+    }
+
+    /// Atomically apply a workflow transition: read current state, validate,
+    /// and persist — all under a single mutex lock to prevent races.
+    ///
+    /// Returns `Ok(Some((previous, new)))` on success, `Ok(None)` if the
+    /// content ID doesn't exist, or `Err` on storage errors.
+    pub fn apply_workflow_transition(
+        &self,
+        id: ContentId,
+        transition: WorkflowTransition,
+    ) -> Result<Option<(WorkflowState, WorkflowState)>> {
+        let conn = self.conn.lock().unwrap();
+        let id_str = id.to_string();
+
+        // Read current state within the same lock.
+        let current_state: WorkflowState = {
+            let mut stmt = conn.prepare("SELECT workflow_state FROM content WHERE id = ?1")?;
+            let mut rows = stmt.query([&id_str])?;
+            match rows.next()? {
+                Some(row) => str_to_enum(&row.get::<_, String>(0)?)?,
+                None => return Ok(None),
+            }
+        };
+
+        // Validate via domain state machine.
+        let new_state = match transition.apply(current_state) {
+            Some(ns) => ns,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "invalid transition {:?} from state {:?}",
+                    transition,
+                    current_state
+                ))
+            }
+        };
+
+        // Persist within the same lock.
+        let rows = conn.execute(
+            "UPDATE content SET workflow_state = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![enum_to_str(&new_state)?, Utc::now().to_rfc3339(), &id_str,],
+        )?;
+        if rows == 0 {
+            return Ok(None);
+        }
+
+        Ok(Some((current_state, new_state)))
+    }
+
+    /// Fetch the current workflow state for a content item.
+    pub fn get_workflow_state(&self, id: ContentId) -> Result<Option<WorkflowState>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT workflow_state FROM content WHERE id = ?1")?;
+        let mut rows = stmt.query([id.to_string()])?;
+        match rows.next()? {
+            Some(row) => {
+                let state_str: String = row.get(0)?;
+                Ok(Some(str_to_enum(&state_str)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Persist the new workflow state for a content item.
+    /// Returns `Ok(true)` if the row was updated, `Ok(false)` if the ID doesn't exist.
+    pub fn update_workflow_state(&self, id: ContentId, new_state: WorkflowState) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE content SET workflow_state = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![
+                enum_to_str(&new_state)?,
+                Utc::now().to_rfc3339(),
+                id.to_string(),
+            ],
+        )?;
+        Ok(rows > 0)
     }
 
     pub fn delete_content(&self, id: ContentId) -> Result<()> {
@@ -448,5 +526,102 @@ mod tests {
         let list = storage.list_content().unwrap();
         let bare_entry = list.iter().find(|c| c.id == bare_id.to_string()).unwrap();
         assert_eq!(bare_entry.variant_count, 0);
+    }
+
+    #[test]
+    fn test_workflow_state_read_and_update() {
+        // COD-376: get_workflow_state and update_workflow_state round-trip.
+        let storage = SqliteStorage::in_memory().unwrap();
+        let now = Utc::now();
+        let content_id = Uuid::new_v4();
+        let content = Content {
+            id: content_id,
+            title: "Workflow Test".to_string(),
+            body: "body".to_string(),
+            format: ContentFormat::Markdown,
+            tags: vec![],
+            created_at: now,
+            updated_at: now,
+            variants: vec![],
+        };
+        storage.save_content(&content).unwrap();
+
+        // Fresh content should be in Draft state.
+        let initial = storage.get_workflow_state(content_id).unwrap();
+        assert_eq!(initial, Some(WorkflowState::Draft));
+
+        // Transition Draft → InReview → Approved.
+        let updated = storage
+            .update_workflow_state(content_id, WorkflowState::InReview)
+            .unwrap();
+        assert!(updated);
+        assert_eq!(
+            storage.get_workflow_state(content_id).unwrap(),
+            Some(WorkflowState::InReview)
+        );
+
+        storage
+            .update_workflow_state(content_id, WorkflowState::Approved)
+            .unwrap();
+        assert_eq!(
+            storage.get_workflow_state(content_id).unwrap(),
+            Some(WorkflowState::Approved)
+        );
+
+        // Non-existent content returns None.
+        let ghost = storage.get_workflow_state(Uuid::new_v4()).unwrap();
+        assert_eq!(ghost, None);
+
+        // update on non-existent returns false.
+        let ghost_update = storage
+            .update_workflow_state(Uuid::new_v4(), WorkflowState::Archived)
+            .unwrap();
+        assert!(!ghost_update);
+    }
+
+    #[test]
+    fn test_apply_workflow_transition_atomic() {
+        // COD-376: atomic read-validate-write via apply_workflow_transition.
+        let storage = SqliteStorage::in_memory().unwrap();
+        let now = Utc::now();
+        let content_id = Uuid::new_v4();
+        let content = Content {
+            id: content_id,
+            title: "Atomic Transition Test".to_string(),
+            body: "body".to_string(),
+            format: ContentFormat::Markdown,
+            tags: vec![],
+            created_at: now,
+            updated_at: now,
+            variants: vec![],
+        };
+        storage.save_content(&content).unwrap();
+
+        // Valid: Draft → InReview.
+        let result = storage
+            .apply_workflow_transition(content_id, WorkflowTransition::SubmitForReview)
+            .unwrap();
+        assert_eq!(
+            result,
+            Some((WorkflowState::Draft, WorkflowState::InReview))
+        );
+
+        // Invalid: InReview → Schedule (must go through Approve first).
+        let err = storage
+            .apply_workflow_transition(content_id, WorkflowTransition::Schedule)
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid transition"));
+
+        // State should still be InReview (failed transition didn't change it).
+        assert_eq!(
+            storage.get_workflow_state(content_id).unwrap(),
+            Some(WorkflowState::InReview)
+        );
+
+        // Non-existent content returns None.
+        let ghost = storage
+            .apply_workflow_transition(Uuid::new_v4(), WorkflowTransition::Archive)
+            .unwrap();
+        assert_eq!(ghost, None);
     }
 }

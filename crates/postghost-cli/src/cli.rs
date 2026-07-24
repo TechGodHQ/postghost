@@ -70,6 +70,16 @@ pub enum Commands {
         id: String,
     },
 
+    /// Transition the workflow state of content
+    State {
+        /// Content ID
+        #[arg(long)]
+        id: String,
+        /// Transition to apply: submit_for_review, approve, schedule, publish, archive, request_changes
+        #[arg(long)]
+        transition: String,
+    },
+
     /// List all content
     List {
         /// Filter by workflow state
