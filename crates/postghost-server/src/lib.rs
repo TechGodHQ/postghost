@@ -1,5 +1,6 @@
 pub mod api;
 pub mod config;
+pub mod format;
 pub mod iris;
 pub mod scheduler;
 pub mod storage;

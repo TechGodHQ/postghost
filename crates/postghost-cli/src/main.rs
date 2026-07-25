@@ -66,11 +66,11 @@ async fn main() -> Result<()> {
 
         Commands::Format { id, platform } => {
             let resp = client
-                .post(format!("{}/api/v1/content/{}/variants", base, id))
+                .post(format!("{}/api/v1/content/{}/format", base, id))
                 .json(&json!({
                     "platform": platform,
-                    "formatted_text": "",
-                    "metadata": {},
+                    "include_hashtags": true,
+                    "include_call_to_action": false,
                 }))
                 .send()
                 .await?;
