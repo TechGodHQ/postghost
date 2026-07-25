@@ -178,6 +178,81 @@ async fn main() -> Result<()> {
                 }
             }
         }
+
+        Commands::Key { command } => match command {
+            cli::KeyCommands::Create { name } => {
+                let resp = client
+                    .post(format!("{}/api/v1/keys", base))
+                    .json(&json!({ "name": name }))
+                    .send()
+                    .await?;
+                if resp.status().is_success() {
+                    let body: serde_json::Value = resp.json().await?;
+                    // Surface the raw key prominently — it's only returned once.
+                    if let Some(key) = body.get("key").and_then(|v| v.as_str()) {
+                        println!("API key created. Store this securely — it won't be shown again:");
+                        println!("  {}", key);
+                        println!();
+                        println!(
+                            "id:         {}",
+                            body.get("id").and_then(|v| v.as_str()).unwrap_or("?")
+                        );
+                        println!(
+                            "name:       {}",
+                            body.get("name").and_then(|v| v.as_str()).unwrap_or("?")
+                        );
+                        println!(
+                            "created_at: {}",
+                            body.get("created_at")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("?")
+                        );
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&body)?);
+                    }
+                } else {
+                    eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+                }
+            }
+            cli::KeyCommands::List => {
+                let resp = client.get(format!("{}/api/v1/keys", base)).send().await?;
+                if resp.status().is_success() {
+                    let body: serde_json::Value = resp.json().await?;
+                    if let Some(keys) = body.get("keys").and_then(|k| k.as_array()) {
+                        if keys.is_empty() {
+                            println!("No agent keys.");
+                        } else {
+                            for k in keys {
+                                println!(
+                                    "{}  {}  created={}  last_used={}",
+                                    k.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                                    k.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                                    k.get("created_at").and_then(|v| v.as_str()).unwrap_or("?"),
+                                    k.get("last_used_at")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("never"),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+                }
+            }
+            cli::KeyCommands::Revoke { id } => {
+                let resp = client
+                    .delete(format!("{}/api/v1/keys/{}", base, id))
+                    .send()
+                    .await?;
+                if resp.status() == reqwest::StatusCode::NO_CONTENT {
+                    println!("Key {} revoked.", id);
+                } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    eprintln!("Key {} not found.", id);
+                } else {
+                    eprintln!("Error: HTTP {} — {}", resp.status(), resp.text().await?);
+                }
+            }
+        },
     }
 
     Ok(())

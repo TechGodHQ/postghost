@@ -48,6 +48,10 @@ config = "0.14"
 # Database
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+# Cryptography (API key hashing)
+sha2 = "0.10"
+hex = "0.4"
+
 # Internal crates
 postghost = { path = "crates/postghost" }
 postghost-server = { path = "crates/postghost-server" }

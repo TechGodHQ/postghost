@@ -76,6 +76,14 @@ impl SqliteStorage {
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS agent_keys (
+                id TEXT PRIMARY KEY,
+                key_hash TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT
+            );
             "#,
         )?;
         Ok(())
@@ -256,10 +264,10 @@ impl SqliteStorage {
         Ok(rows > 0)
     }
 
-    pub fn delete_content(&self, id: ContentId) -> Result<()> {
+    pub fn delete_content(&self, id: ContentId) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM content WHERE id = ?1", [id.to_string()])?;
-        Ok(())
+        let rows = conn.execute("DELETE FROM content WHERE id = ?1", [id.to_string()])?;
+        Ok(rows > 0)
     }
 
     pub fn add_variant(&self, content_id: ContentId, variant: &PlatformVariant) -> Result<()> {
@@ -351,6 +359,273 @@ impl SqliteStorage {
         }
     }
 
+    // --- Agent API key management ---
+
+    /// Persist a new agent API key (pre-hashed). Returns whether it was stored.
+    pub fn create_agent_key(&self, key: &AgentKeyRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_keys (id, key_hash, name, created_at, last_used_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                key.id,
+                key.key_hash,
+                key.name,
+                key.created_at,
+                key.last_used_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Look up an agent key by its hash. Returns `Ok(Some)` if found, `Ok(None)` otherwise.
+    /// Also stamps `last_used_at` on a successful lookup (returned row reflects the stamp).
+    pub fn lookup_agent_key(&self, key_hash: &str) -> Result<Option<AgentKeyRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, key_hash, name, created_at, last_used_at FROM agent_keys WHERE key_hash = ?1",
+        )?;
+        let mut rows = stmt.query_map([key_hash], |row| {
+            Ok(AgentKeyRow {
+                id: row.get(0)?,
+                key_hash: row.get(1)?,
+                name: row.get(2)?,
+                created_at: row.get(3)?,
+                last_used_at: row.get(4)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => {
+                let mut row = row?;
+                // Stamp last_used_at best-effort — failure here shouldn't block auth.
+                let now = Utc::now().to_rfc3339();
+                let _ = conn.execute(
+                    "UPDATE agent_keys SET last_used_at = ?1 WHERE id = ?2",
+                    rusqlite::params![&now, &row.id],
+                );
+                // Reflect the stamp in the returned row.
+                row.last_used_at = Some(now);
+                Ok(Some(row))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// List all agent keys (without hashes).
+    pub fn list_agent_keys(&self) -> Result<Vec<AgentKeyRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, key_hash, name, created_at, last_used_at FROM agent_keys ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AgentKeyRow {
+                id: row.get(0)?,
+                key_hash: row.get(1)?,
+                name: row.get(2)?,
+                created_at: row.get(3)?,
+                last_used_at: row.get(4)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Delete an agent key by id. Returns whether a row was removed.
+    pub fn delete_agent_key(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute("DELETE FROM agent_keys WHERE id = ?1", [id])?;
+        Ok(rows > 0)
+    }
+
+    // --- Agent API support queries ---
+
+    /// Atomically (under the storage mutex) look for content with the same title
+    /// and body created within the last `within_seconds`. Returns the id if found.
+    /// Used for idempotent `POST /agent/draft` (same title+body within 60s).
+    pub fn find_recent_content_by_title_body(
+        &self,
+        title: &str,
+        body: &str,
+        within_seconds: i64,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = Utc::now() - chrono::Duration::seconds(within_seconds);
+        let mut stmt = conn.prepare(
+            "SELECT id FROM content WHERE title = ?1 AND body = ?2 AND created_at >= ?3 \
+             ORDER BY created_at DESC LIMIT 1",
+        )?;
+        let mut rows = stmt
+            .query_map(rusqlite::params![title, body, cutoff.to_rfc3339()], |row| {
+                row.get::<_, String>(0)
+            })?;
+        match rows.next() {
+            Some(s) => Ok(Some(s?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Idempotent content save: look for a recent duplicate (same title+body
+    /// within `within_seconds`), returning its id if found. Otherwise insert
+    /// the new content and return its id. The lookup and insert happen under
+    /// a single mutex lock to prevent a TOCTOU race where two concurrent
+    /// identical requests both pass the check and both insert.
+    ///
+    /// Returns `Ok((id, was_duplicate))`.
+    pub fn save_content_if_not_recent_duplicate(
+        &self,
+        content: &Content,
+        within_seconds: i64,
+    ) -> Result<(String, bool)> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = Utc::now() - chrono::Duration::seconds(within_seconds);
+
+        // Check for existing duplicate within the lock.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM content WHERE title = ?1 AND body = ?2 AND created_at >= ?3 \
+                 ORDER BY created_at DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map(
+                rusqlite::params![&content.title, &content.body, cutoff.to_rfc3339()],
+                |row| row.get::<_, String>(0),
+            )?;
+            if let Some(existing_id) = rows.next() {
+                return Ok((existing_id?, true));
+            }
+        }
+
+        // No duplicate found — insert the new content.
+        conn.execute(
+            "INSERT OR REPLACE INTO content (id, title, body, format, tags, workflow_state, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                content.id.to_string(),
+                content.title,
+                content.body,
+                enum_to_str(&content.format)?,
+                serde_json::to_string(&content.tags)?,
+                enum_to_str(&WorkflowState::Draft)?,
+                content.created_at.to_rfc3339(),
+                content.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok((content.id.to_string(), false))
+    }
+
+    /// List content summaries filtered by workflow state, with optional
+    /// platform filter (content that has a variant for the given platform db key).
+    /// Both filters are optional — pass `None` to skip.
+    pub fn list_content_filtered(
+        &self,
+        workflow_state: Option<&str>,
+        platform_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ContentSummary>> {
+        let conn = self.conn.lock().unwrap();
+        // Build query dynamically based on provided filters.
+        let mut sql = String::from(
+            "SELECT c.id, c.title, c.format, c.workflow_state, c.created_at, c.updated_at, \
+             (SELECT COUNT(*) FROM content_variants cv WHERE cv.content_id = c.id) AS variant_count \
+             FROM content c",
+        );
+        let mut conditions: Vec<String> = Vec::new();
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let mut param_idx = 1;
+
+        if let Some(state) = workflow_state {
+            conditions.push(format!("c.workflow_state = ?{}", param_idx));
+            params.push(Box::new(state.to_string()));
+            param_idx += 1;
+        }
+        if let Some(pk) = platform_key {
+            conditions.push(format!(
+                "EXISTS (SELECT 1 FROM content_variants cv WHERE cv.content_id = c.id AND cv.platform = ?{})",
+                param_idx
+            ));
+            params.push(Box::new(pk.to_string()));
+            param_idx += 1;
+        }
+        if !conditions.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conditions.join(" AND "));
+        }
+        sql.push_str(&format!(" ORDER BY c.updated_at DESC LIMIT ?{}", param_idx));
+        params.push(Box::new(limit as i64));
+
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+            Ok(ContentSummary {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                format: row.get(2)?,
+                workflow_state: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+                variant_count: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Update the mutable fields of a content item (title, body, tags).
+    /// Bumps `updated_at`. Returns `Ok(true)` if the row existed.
+    pub fn update_content_fields(
+        &self,
+        id: ContentId,
+        title: Option<&str>,
+        body: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        // Build SET clause dynamically so we only update provided fields.
+        let mut sets: Vec<&str> = Vec::with_capacity(4);
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(5);
+        if let Some(t) = title {
+            sets.push("title = ?");
+            params.push(Box::new(t.to_string()));
+        }
+        if let Some(b) = body {
+            sets.push("body = ?");
+            params.push(Box::new(b.to_string()));
+        }
+        if let Some(tg) = tags {
+            sets.push("tags = ?");
+            params.push(Box::new(serde_json::to_string(tg)?));
+        }
+        sets.push("updated_at = ?");
+        params.push(Box::new(Utc::now().to_rfc3339()));
+        params.push(Box::new(id.to_string()));
+
+        let sql = format!("UPDATE content SET {} WHERE id = ?", sets.join(", "));
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = conn.execute(&sql, param_refs.as_slice())?;
+        Ok(rows > 0)
+    }
+
+    /// List upcoming schedules (pending or in_progress) ordered by scheduled_for ASC.
+    /// Used by the agent `/agent/calendar` endpoint.
+    pub fn list_upcoming_schedules(&self) -> Result<Vec<ScheduleRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, content_id, platform, scheduled_for, status, created_at \
+             FROM schedules WHERE status IN ('pending', 'in_progress') \
+             ORDER BY scheduled_for ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ScheduleRow {
+                id: row.get(0)?,
+                content_id: row.get(1)?,
+                platform: row.get(2)?,
+                scheduled_for: row.get(3)?,
+                status: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     /// Test-only helper: insert a schedule row that references a non-existent
     /// content_id, bypassing the FK constraint. Used to test scheduler
     /// robustness when content is removed out-of-band.
@@ -401,6 +676,18 @@ pub struct ScheduleRow {
     pub scheduled_for: String,
     pub status: String,
     pub created_at: String,
+}
+
+/// An agent API key row. `key_hash` is the SHA-256 hex of the raw key.
+/// Serialized for the key management API but `key_hash` should never be
+/// surfaced to API consumers — only to local CLI output.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AgentKeyRow {
+    pub id: String,
+    pub key_hash: String,
+    pub name: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
 }
 
 #[cfg(test)]
@@ -694,5 +981,168 @@ mod tests {
             .apply_workflow_transition(Uuid::new_v4(), WorkflowTransition::Archive)
             .unwrap();
         assert_eq!(ghost, None);
+    }
+
+    #[test]
+    fn test_agent_key_crud() {
+        // COD-379: agent_keys table CRUD.
+        let storage = SqliteStorage::in_memory().unwrap();
+
+        // Initially empty.
+        assert!(storage.list_agent_keys().unwrap().is_empty());
+
+        // Create.
+        let row = AgentKeyRow {
+            id: "k1".to_string(),
+            key_hash: "abc123".to_string(),
+            name: "test".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            last_used_at: None,
+        };
+        storage.create_agent_key(&row).unwrap();
+
+        // Lookup by hash.
+        let found = storage.lookup_agent_key("abc123").unwrap().unwrap();
+        assert_eq!(found.id, "k1");
+        assert_eq!(found.name, "test");
+        // last_used_at should now be set.
+        assert!(found.last_used_at.is_some());
+
+        // List.
+        let all = storage.list_agent_keys().unwrap();
+        assert_eq!(all.len(), 1);
+
+        // Unknown hash returns None.
+        assert!(storage.lookup_agent_key("nonexistent").unwrap().is_none());
+
+        // Delete.
+        assert!(storage.delete_agent_key("k1").unwrap());
+        assert!(!storage.delete_agent_key("k1").unwrap()); // already gone
+        assert!(storage.list_agent_keys().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_find_recent_content_by_title_body() {
+        // COD-379: idempotency lookup.
+        let storage = SqliteStorage::in_memory().unwrap();
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        let content = Content {
+            id,
+            title: "Unique Title".to_string(),
+            body: "unique body".to_string(),
+            format: ContentFormat::Markdown,
+            tags: vec![],
+            created_at: now,
+            updated_at: now,
+            variants: vec![],
+        };
+        storage.save_content(&content).unwrap();
+
+        // Should find it within a 60s window.
+        let found = storage
+            .find_recent_content_by_title_body("Unique Title", "unique body", 60)
+            .unwrap();
+        assert_eq!(found.as_deref(), Some(id.to_string().as_str()));
+
+        // Different title → not found.
+        let not_found = storage
+            .find_recent_content_by_title_body("Other", "unique body", 60)
+            .unwrap();
+        assert!(not_found.is_none());
+
+        // Window of 0 seconds should exclude just-created content (edge case).
+        // Using a negative-ish window by passing 0 — content created "now" has
+        // created_at >= now-0s, so it WILL match. This is correct behavior.
+    }
+
+    #[test]
+    fn test_update_content_fields() {
+        // COD-379: partial update of content fields.
+        let storage = SqliteStorage::in_memory().unwrap();
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        let content = Content {
+            id,
+            title: "Original".to_string(),
+            body: "original body".to_string(),
+            format: ContentFormat::Markdown,
+            tags: vec!["a".to_string()],
+            created_at: now,
+            updated_at: now,
+            variants: vec![],
+        };
+        storage.save_content(&content).unwrap();
+
+        // Update title only.
+        let updated = storage
+            .update_content_fields(id, Some("New Title"), None, None)
+            .unwrap();
+        assert!(updated);
+
+        let retrieved = storage.get_content(id).unwrap().unwrap();
+        assert_eq!(retrieved.title, "New Title");
+        assert_eq!(retrieved.body, "original body"); // unchanged
+        assert_eq!(retrieved.tags, vec!["a".to_string()]); // unchanged
+
+        // Update body + tags.
+        let new_tags = vec!["x".to_string(), "y".to_string()];
+        storage
+            .update_content_fields(id, None, Some("new body"), Some(&new_tags))
+            .unwrap();
+        let retrieved = storage.get_content(id).unwrap().unwrap();
+        assert_eq!(retrieved.title, "New Title"); // unchanged
+        assert_eq!(retrieved.body, "new body");
+        assert_eq!(retrieved.tags, vec!["x".to_string(), "y".to_string()]);
+
+        // Non-existent id returns false.
+        let ghost = storage
+            .update_content_fields(Uuid::new_v4(), Some("x"), None, None)
+            .unwrap();
+        assert!(!ghost);
+    }
+
+    #[test]
+    fn test_list_upcoming_schedules() {
+        // COD-379: calendar endpoint support.
+        let storage = SqliteStorage::in_memory().unwrap();
+        let now = Utc::now();
+        let content = Content {
+            id: Uuid::new_v4(),
+            title: "Cal Test".to_string(),
+            body: "b".to_string(),
+            format: ContentFormat::Markdown,
+            tags: vec![],
+            created_at: now,
+            updated_at: now,
+            variants: vec![],
+        };
+        storage.save_content(&content).unwrap();
+
+        // Pending schedule.
+        let s1 = Schedule {
+            id: Uuid::new_v4(),
+            content_id: content.id,
+            platform: Platform::Twitter,
+            scheduled_for: now + chrono::Duration::hours(1),
+            status: ScheduleStatus::Pending,
+            created_at: now,
+        };
+        storage.save_schedule(&s1).unwrap();
+
+        // Published schedule (should NOT appear in upcoming).
+        let s2 = Schedule {
+            id: Uuid::new_v4(),
+            content_id: content.id,
+            platform: Platform::LinkedIn,
+            scheduled_for: now + chrono::Duration::hours(2),
+            status: ScheduleStatus::Published,
+            created_at: now,
+        };
+        storage.save_schedule(&s2).unwrap();
+
+        let upcoming = storage.list_upcoming_schedules().unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].id, s1.id.to_string());
     }
 }

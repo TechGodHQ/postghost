@@ -87,6 +87,30 @@ pub enum Commands {
         state: Option<String>,
     },
 
+    /// Manage agent API keys
+    Key {
+        #[command(subcommand)]
+        command: KeyCommands,
+    },
+
     /// Show server health and Iris connection status
     Doctor,
+}
+
+#[derive(Subcommand)]
+pub enum KeyCommands {
+    /// Create a new agent API key
+    Create {
+        /// Human-readable name for the key
+        #[arg(long)]
+        name: String,
+    },
+    /// List all agent API keys (without raw values)
+    List,
+    /// Revoke an agent API key by id
+    Revoke {
+        /// Key id
+        #[arg(long)]
+        id: String,
+    },
 }

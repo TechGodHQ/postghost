@@ -44,6 +44,15 @@ pub fn build_router_from_arc(state: Arc<AppState>) -> Router {
         .route("/api/v1/content/:id/format", post(format_content_route))
         .route("/api/v1/schedule", get(list_schedule).post(create_schedule))
         .route("/api/v1/publish/:id", post(publish_content))
+        // Agent API surface — protected by API key middleware.
+        .merge(
+            crate::agent_api::agent_routes().layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::auth::require_api_key,
+            )),
+        )
+        // Key management (unauthenticated — for local operator via CLI).
+        .merge(crate::agent_api::key_management_routes())
         .with_state(state)
 }
 

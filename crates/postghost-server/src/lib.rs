@@ -1,4 +1,6 @@
+pub mod agent_api;
 pub mod api;
+pub mod auth;
 pub mod config;
 pub mod format;
 pub mod iris;
