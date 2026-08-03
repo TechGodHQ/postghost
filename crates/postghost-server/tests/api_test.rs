@@ -22,9 +22,14 @@ use tower::util::ServiceExt;
 // ---------------------------------------------------------------------------
 
 /// Build a test `AppState` backed by an in-memory SQLite database.
+///
+/// `IrisClient` is pointed at `127.0.0.1:1` (port 1, privileged and never
+/// listening) so that no real network call can succeed. The `/health`
+/// handler's `iris_client.health()` call will fail immediately with a
+/// connection-refused error and gracefully return `iris_connected: false`.
 fn test_state() -> Arc<api::AppState> {
     let storage = SqliteStorage::in_memory().expect("in-memory db");
-    let iris_client = IrisClient::new("http://localhost:8090".to_string());
+    let iris_client = IrisClient::new("http://127.0.0.1:1".to_string());
     Arc::new(api::AppState {
         storage,
         iris_client,
