@@ -52,6 +52,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 hex = "0.4"
 
+# MCP Streamable HTTP runtime (Hydra v0.4.0 — the first release with this crate)
+hydra-mcp-http = { git = "https://github.com/TechGodHQ/hydra", tag = "v0.4.0" }
+
 # Internal crates
 postghost = { path = "crates/postghost" }
 postghost-server = { path = "crates/postghost-server" }

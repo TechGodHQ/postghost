@@ -22,14 +22,28 @@ pub struct AppState {
     pub config: ServerConfig,
 }
 
-pub fn build_router(state: AppState) -> Router {
+pub fn build_router(state: AppState) -> anyhow::Result<Router> {
     build_router_from_arc(Arc::new(state))
 }
 
 /// Build a router from an already-Arc'd state. Used when the server shares
 /// the state with the background scheduler task.
-pub fn build_router_from_arc(state: Arc<AppState>) -> Router {
-    Router::new()
+///
+/// # Errors
+///
+/// Returns an error if the static MCP tool manifest is rejected by the
+/// `hydra-mcp-http` runtime.
+pub fn build_router_from_arc(state: Arc<AppState>) -> anyhow::Result<Router> {
+    // Both the agent REST surface and the MCP surface sit behind the same
+    // bearer-key middleware.
+    let agent_routes = crate::agent_api::agent_routes().layer(
+        axum::middleware::from_fn_with_state(state.clone(), crate::auth::require_api_key),
+    );
+    let mcp_router = crate::mcp::mcp_router(state.clone())?.layer(
+        axum::middleware::from_fn_with_state(state.clone(), crate::auth::require_api_key),
+    );
+
+    Ok(Router::new()
         .route("/health", get(health))
         .route("/api/v1/content", get(list_content).post(create_content))
         .route(
@@ -45,15 +59,12 @@ pub fn build_router_from_arc(state: Arc<AppState>) -> Router {
         .route("/api/v1/schedule", get(list_schedule).post(create_schedule))
         .route("/api/v1/publish/{id}", post(publish_content))
         // Agent API surface — protected by API key middleware.
-        .merge(
-            crate::agent_api::agent_routes().layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                crate::auth::require_api_key,
-            )),
-        )
+        .merge(agent_routes)
+        // MCP Streamable HTTP surface — same auth layer.
+        .nest_service("/mcp", mcp_router)
         // Key management (unauthenticated — for local operator via CLI).
         .merge(crate::agent_api::key_management_routes())
-        .with_state(state)
+        .with_state(state))
 }
 
 // --- Health ---

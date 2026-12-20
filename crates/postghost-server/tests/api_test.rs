@@ -39,7 +39,7 @@ fn test_state() -> Arc<api::AppState> {
 
 /// Build a full production-like router from the given state.
 fn test_router(state: Arc<api::AppState>) -> axum::Router {
-    api::build_router_from_arc(state)
+    api::build_router_from_arc(state).expect("build router")
 }
 
 /// Collect the response body into a `serde_json::Value`.

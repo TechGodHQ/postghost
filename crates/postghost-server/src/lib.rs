@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod format;
 pub mod iris;
+pub mod mcp;
 pub mod scheduler;
 pub mod storage;
 
@@ -44,7 +45,7 @@ pub async fn run(config: config::ServerConfig) -> anyhow::Result<()> {
 
     // Bind the listener BEFORE spawning the scheduler, so a port-in-use failure
     // returns early without leaking a detached polling task.
-    let app = api::build_router_from_arc(state.clone());
+    let app = api::build_router_from_arc(state.clone())?;
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("PostGhost server listening on {}", addr);
