@@ -25,6 +25,7 @@ uuid.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 hex.workspace = true
+hydra-mcp-http.workspace = true
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

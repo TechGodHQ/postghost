@@ -16,14 +16,19 @@ fn server_url(args: &Cli) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .init();
-
     let args = Cli::parse();
+
+    // `postghost-server` installs its own subscriber when serving; installing
+    // one here too would panic on the double global default.
+    if !matches!(&args.command, Commands::Serve { .. }) {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .init();
+    }
+
     let base = server_url(&args);
     let client = reqwest::Client::new();
 

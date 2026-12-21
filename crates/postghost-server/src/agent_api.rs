@@ -27,6 +27,9 @@ use crate::storage::AgentKeyRow;
 /// creating a duplicate.
 const IDEMPOTENCY_WINDOW_SECS: i64 = 60;
 
+/// Error type shared by the agent operations and their HTTP wrappers.
+pub(crate) type AgentError = (StatusCode, String);
+
 // ============================================================================
 // Router
 // ============================================================================
@@ -86,6 +89,16 @@ pub async fn create_draft(
     _auth: axum::Extension<AuthenticatedAgent>,
     Json(req): Json<CreateDraftRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let (status, value) = create_draft_impl(&state, &req)?;
+    Ok((status, Json(value)))
+}
+
+/// Shared implementation of draft creation used by both `POST /agent/draft`
+/// and the `create_draft` MCP tool.
+pub(crate) fn create_draft_impl(
+    state: &AppState,
+    req: &CreateDraftRequest,
+) -> Result<(StatusCode, Value), AgentError> {
     let now = Utc::now();
     let id = Uuid::new_v4();
     let content = postghost::Content {
@@ -113,7 +126,7 @@ pub async fn create_draft(
     };
     Ok((
         status,
-        Json(json!({
+        json!({
             "id": saved_id,
             "title": req.title,
             "format": content.format,
@@ -126,7 +139,7 @@ pub async fn create_draft(
             } else {
                 ""
             },
-        })),
+        }),
     ))
 }
 
@@ -152,6 +165,15 @@ pub async fn list_posts(
     _auth: axum::Extension<AuthenticatedAgent>,
     Query(query): Query<ListPostsQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    Ok(Json(list_posts_impl(&state, &query)?))
+}
+
+/// Shared implementation of post listing used by both `GET /agent/posts` and
+/// the `list_posts` MCP tool.
+pub(crate) fn list_posts_impl(
+    state: &AppState,
+    query: &ListPostsQuery,
+) -> Result<Value, AgentError> {
     // Convert platform from db_key form if provided.
     let platform_key = query
         .platform
@@ -167,7 +189,7 @@ pub async fn list_posts(
             query.limit.min(200),
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "posts": items, "count": items.len() })))
+    Ok(json!({ "posts": items, "count": items.len() }))
 }
 
 /// `GET /agent/posts/:id` — fetch a single post.
@@ -176,13 +198,19 @@ pub async fn get_post(
     _auth: axum::Extension<AuthenticatedAgent>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let uuid = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(get_post_impl(&state, &id)?))
+}
+
+/// Shared implementation of single-post lookup used by both
+/// `GET /agent/posts/:id` and the `get_post` MCP tool.
+pub(crate) fn get_post_impl(state: &AppState, id: &str) -> Result<Value, AgentError> {
+    let uuid = Uuid::parse_str(id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let content = state
         .storage
         .get_content(uuid)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     match content {
-        Some(c) => Ok(Json(serde_json::to_value(&c).unwrap_or_default())),
+        Some(c) => Ok(serde_json::to_value(&c).unwrap_or_default()),
         None => Err((StatusCode::NOT_FOUND, "content not found".to_string())),
     }
 }
@@ -201,7 +229,17 @@ pub async fn update_post(
     Path(id): Path<String>,
     Json(req): Json<UpdatePostRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let uuid = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(update_post_impl(&state, &id, &req)?))
+}
+
+/// Shared implementation of post updates used by both `PUT /agent/posts/:id`
+/// and the `update_post` MCP tool.
+pub(crate) fn update_post_impl(
+    state: &AppState,
+    id: &str,
+    req: &UpdatePostRequest,
+) -> Result<Value, AgentError> {
+    let uuid = Uuid::parse_str(id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     // Verify existence first so we can return 404 distinctly from "0 rows updated".
     let exists = state
@@ -224,14 +262,14 @@ pub async fn update_post(
             "update reported no rows changed despite existence check".to_string(),
         ));
     }
-    Ok(Json(json!({
+    Ok(json!({
         "id": uuid,
         "updated": {
             "title": req.title.is_some(),
             "body": req.body.is_some(),
             "tags": req.tags.is_some(),
         },
-    })))
+    }))
 }
 
 /// `DELETE /agent/posts/:id` — delete a post.
@@ -240,13 +278,20 @@ pub async fn delete_post(
     _auth: axum::Extension<AuthenticatedAgent>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let uuid = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    delete_post_impl(&state, &id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Shared implementation of post deletion used by both `DELETE /agent/posts/:id`
+/// and the `delete_post` MCP tool.
+pub(crate) fn delete_post_impl(state: &AppState, id: &str) -> Result<(), AgentError> {
+    let uuid = Uuid::parse_str(id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let deleted = state
         .storage
         .delete_content(uuid)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if deleted {
-        Ok(StatusCode::NO_CONTENT)
+        Ok(())
     } else {
         Err((StatusCode::NOT_FOUND, "content not found".to_string()))
     }
@@ -266,7 +311,19 @@ pub async fn schedule_post(
     Path(id): Path<String>,
     Json(req): Json<SchedulePostRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
-    let content_id = Uuid::parse_str(&id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (status, value) = schedule_post_impl(&state, &id, &req)?;
+    Ok((status, Json(value)))
+}
+
+/// Shared implementation of scheduling used by both
+/// `POST /agent/posts/:id/schedule` and the `schedule_post` MCP tool. It only
+/// records the schedule — publishing remains the scheduler's job.
+pub(crate) fn schedule_post_impl(
+    state: &AppState,
+    id: &str,
+    req: &SchedulePostRequest,
+) -> Result<(StatusCode, Value), AgentError> {
+    let content_id = Uuid::parse_str(id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     // Verify content exists.
     let exists = state
@@ -297,14 +354,14 @@ pub async fn schedule_post(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({
+        json!({
             "id": schedule.id,
             "content_id": content_id,
             "platform": platform.to_db_key(),
             "scheduled_for": schedule.scheduled_for.to_rfc3339(),
             "status": "pending",
             "created_at": schedule.created_at.to_rfc3339(),
-        })),
+        }),
     ))
 }
 
@@ -313,13 +370,17 @@ pub async fn calendar(
     State(state): State<Arc<AppState>>,
     _auth: axum::Extension<AuthenticatedAgent>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    Ok(Json(calendar_impl(&state)?))
+}
+
+/// Shared implementation of the calendar query used by both
+/// `GET /agent/calendar` and the `calendar` MCP tool.
+pub(crate) fn calendar_impl(state: &AppState) -> Result<Value, AgentError> {
     let upcoming = state
         .storage
         .list_upcoming_schedules()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(
-        json!({ "upcoming": upcoming, "count": upcoming.len() }),
-    ))
+    Ok(json!({ "upcoming": upcoming, "count": upcoming.len() }))
 }
 
 // ============================================================================
