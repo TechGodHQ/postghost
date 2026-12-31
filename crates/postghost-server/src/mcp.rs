@@ -13,16 +13,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agent_api::{
-    calendar_impl, create_draft_impl, delete_post_impl, get_post_impl, list_posts_impl,
-    schedule_post_impl, update_post_impl, CreateDraftRequest, ListPostsQuery, SchedulePostRequest,
-    UpdatePostRequest,
+    calendar_impl, create_draft_impl, delete_post_impl, format_content_impl, get_post_impl,
+    list_posts_impl, publish_content_impl, schedule_post_impl, update_post_impl,
+    CreateDraftRequest, ListPostsQuery, SchedulePostRequest, UpdatePostRequest,
 };
-use crate::api::AppState;
+use crate::api::{AppState, FormatContentRequest};
 
 /// Server name reported by `server/discover`.
 const SERVER_NAME: &str = "postghost";
 
-/// The seven agent operations, described as MCP tools. The manifest is
+/// The nine agent operations, described as MCP tools. The manifest is
 /// hand-written because PostGhost is not Hydra-projected; it mirrors the
 /// `/agent/*` request types.
 #[must_use]
@@ -135,6 +135,36 @@ pub fn tool_manifest() -> Value {
                     "properties": {},
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "format_content",
+                "description": "Format a PostGhost post for a platform using the non-LLM baseline and persist the platform variant.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Post UUID" },
+                        "platform": { "type": "string", "description": "Target platform db key (twitter, linked_in, instagram, blog, other:<name>)" },
+                        "include_hashtags": { "type": "boolean", "description": "Append hashtags derived from content tags (default true)" },
+                        "include_call_to_action": { "type": "boolean", "description": "Append the call-to-action suffix (default false)" },
+                        "max_length": { "type": "integer", "minimum": 1, "description": "Override the platform's default max length" },
+                        "tone": { "type": "string", "description": "Reserved for future LLM formatting; ignored by the baseline" }
+                    },
+                    "required": ["id", "platform"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "publish",
+                "description": "Publish a PostGhost post through Iris, splitting threads per platform. Uses the saved platform variant when one exists.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Post UUID" },
+                        "platform": { "type": "string", "description": "Target platform db key; omit to publish the raw body as one message" }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }
             }
         ]
     })
@@ -198,6 +228,19 @@ async fn dispatch(state: Arc<AppState>, name: String, arguments: Value) -> Resul
             Ok(value)
         }
         "calendar" => calendar_impl(&state).map_err(format_error),
+        "format_content" => {
+            let args: FormatContentArguments = parse_arguments(arguments)?;
+            let (_status, value) = format_content_impl(&state, &args.id, &args.req)
+                .await
+                .map_err(format_error)?;
+            Ok(value)
+        }
+        "publish" => {
+            let args: PublishArguments = parse_arguments(arguments)?;
+            publish_content_impl(&state, &args.id, args.platform.as_deref())
+                .await
+                .map_err(format_error)
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -228,4 +271,17 @@ struct SchedulePostArguments {
     id: String,
     platform: String,
     scheduled_for: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FormatContentArguments {
+    id: String,
+    #[serde(flatten)]
+    req: FormatContentRequest,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublishArguments {
+    id: String,
+    platform: Option<String>,
 }
