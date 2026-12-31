@@ -46,8 +46,8 @@ cargo run -- doctor
 PostGhost exposes its agent operations twice from the same process and the same
 shared implementation:
 
-- `/agent/*` — REST/JSON endpoints for programmatic draft, post, schedule and
-  calendar access.
+- `/agent/*` — REST/JSON endpoints for programmatic draft, format, publish,
+  post, schedule and calendar access.
 - `/mcp` — MCP Streamable HTTP (protocol `2026-07-28`), served by the
   `hydra-mcp-http` v0.4.0 runtime.
 
@@ -55,8 +55,9 @@ Both surfaces require an agent API key sent as `Authorization: Bearer pgk_...`.
 Create a key with `POST /api/v1/keys` (unauthenticated, intended for the local
 operator) and attach it to every request.
 
-The MCP endpoint exposes seven tools — `create_draft`, `list_posts`, `get_post`,
-`update_post`, `delete_post`, `schedule_post`, `calendar` — each backed by the
+The MCP endpoint exposes nine tools — `create_draft`, `list_posts`, `get_post`,
+`update_post`, `delete_post`, `schedule_post`, `calendar`, `format_content`,
+`publish` — each backed by the
 same code path as its REST counterpart. MCP clients must send
 `MCP-Protocol-Version: 2026-07-28`, an `Mcp-Method` header matching the JSON-RPC
 method, and `Mcp-Name` for `tools/call`. Requests that present an `Origin`

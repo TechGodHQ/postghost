@@ -18,8 +18,12 @@ use tower::util::ServiceExt;
 use serde_json::{json, Value};
 
 fn test_state() -> Arc<AppState> {
+    test_state_with_iris("http://localhost:8090")
+}
+
+fn test_state_with_iris(iris_url: &str) -> Arc<AppState> {
     let storage = SqliteStorage::in_memory().expect("in-memory db");
-    let iris_client = IrisClient::new("http://localhost:8090".to_string());
+    let iris_client = IrisClient::new(iris_url.to_string());
     Arc::new(AppState {
         storage,
         iris_client,
@@ -562,4 +566,227 @@ async fn test_calendar_lists_upcoming() {
     assert_eq!(resp.status(), StatusCode::OK);
     let v = body_to_json(resp.into_body()).await;
     assert_eq!(v["count"].as_u64(), Some(1));
+}
+
+// ---------------------------------------------------------------------------
+// Format + publish on the agent surface
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_agent_format_and_publish_require_auth() {
+    let state = test_state();
+    let id = uuid::Uuid::new_v4();
+
+    let resp = send(
+        state.clone(),
+        "POST",
+        &format!("/agent/posts/{}/format", id),
+        None,
+        Some(json!({ "platform": "twitter" })),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = send(
+        state,
+        "POST",
+        &format!("/agent/posts/{}/publish", id),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_agent_publish_unreachable_iris_returns_partial() {
+    let state = test_state_with_iris("http://127.0.0.1:1");
+    let (_id, key) = create_key(state.clone()).await;
+
+    let resp = send_authed(
+        state.clone(),
+        "POST",
+        "/agent/draft",
+        &key,
+        Some(json!({ "title": "Partial", "body": "Publish into the void" })),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let content_id = body_to_json(resp.into_body()).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = send_authed(
+        state,
+        "POST",
+        &format!("/agent/posts/{}/publish?platform=twitter", content_id),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_to_json(resp.into_body()).await;
+    assert_eq!(v["status"].as_str(), Some("partial"));
+    assert_eq!(v["content_id"].as_str(), Some(content_id.as_str()));
+    let segments = v["segments"].as_array().expect("segments");
+    assert!(!segments.is_empty());
+    for segment in segments {
+        assert_eq!(segment["status"].as_str(), Some("failed"));
+        assert!(
+            segment["error"]
+                .as_str()
+                .map(|error| !error.is_empty())
+                .unwrap_or(false),
+            "failed segment must carry an error string"
+        );
+    }
+}
+
+/// Spawn a minimal Iris stub on a loopback port. It records every JSON request
+/// body it receives and answers 200 with `{"ok":true}`.
+async fn spawn_iris_stub() -> (String, Arc<tokio::sync::Mutex<Vec<Value>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind iris stub");
+    let addr = listener.local_addr().expect("stub address");
+    let captured: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let sink = captured.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sink = sink.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut needed: Option<usize> = None;
+                loop {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if needed.is_none() {
+                        if let Some(head_end) = find_bytes(&buf, b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..head_end]);
+                            let content_length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            needed = Some(head_end + 4 + content_length);
+                        }
+                    }
+                    if let Some(total) = needed {
+                        if buf.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                if let Some(head_end) = find_bytes(&buf, b"\r\n\r\n") {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&buf[head_end + 4..]) {
+                        sink.lock().await.push(value);
+                    }
+                }
+                let body = br#"{"ok":true}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    (format!("http://{addr}"), captured)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[tokio::test]
+async fn test_agent_publish_with_stub_iris_splits_and_nonces() {
+    let (iris_url, captured) = spawn_iris_stub().await;
+    let state = test_state_with_iris(&iris_url);
+    let (_id, key) = create_key(state.clone()).await;
+
+    // Long enough for a multi-segment Twitter thread.
+    let body = "word ".repeat(150).trim().to_string();
+    let resp = send_authed(
+        state.clone(),
+        "POST",
+        "/agent/draft",
+        &key,
+        Some(json!({ "title": "Thread", "body": body })),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let content_id = body_to_json(resp.into_body()).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = send_authed(
+        state,
+        "POST",
+        &format!("/agent/posts/{}/publish?platform=twitter", content_id),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_to_json(resp.into_body()).await;
+    assert_eq!(v["status"].as_str(), Some("published"));
+    assert_eq!(v["platform"].as_str(), Some("twitter"));
+
+    let expected =
+        postghost_server::format::split_for_platform(&body, &postghost::Platform::Twitter, None);
+    assert!(expected.len() > 1, "fixture must produce a thread");
+    let segments = v["segments"].as_array().expect("segments");
+    assert_eq!(segments.len(), expected.len());
+    for (index, segment) in segments.iter().enumerate() {
+        assert_eq!(segment["index"].as_u64(), Some(index as u64));
+        assert_eq!(segment["total"].as_u64(), Some(expected.len() as u64));
+        assert_eq!(segment["status"].as_str(), Some("published"));
+        assert!(segment["error"].is_null());
+    }
+
+    let captured = captured.lock().await;
+    assert_eq!(
+        captured.len(),
+        expected.len(),
+        "stub must receive one request per segment"
+    );
+    for (index, payload) in captured.iter().enumerate() {
+        let conversation_id = payload["conversation_id"]
+            .as_str()
+            .expect("conversation_id");
+        let prefix = format!("{content_id}/{index}#");
+        assert!(
+            conversation_id.starts_with(&prefix),
+            "conversation id {conversation_id} must start with {prefix}"
+        );
+        let run_id = conversation_id.rsplit('#').next().expect("run id");
+        assert!(
+            !run_id.is_empty() && run_id.chars().all(|c| c.is_ascii_digit()),
+            "run id {run_id} must be the millisecond nonce"
+        );
+        assert_eq!(payload["body"].as_str(), Some(expected[index].as_str()));
+    }
 }

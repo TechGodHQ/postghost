@@ -142,14 +142,14 @@ async fn test_mcp_server_discover_returns_postghost() {
 }
 
 #[tokio::test]
-async fn test_mcp_tools_list_returns_seven_tools() {
+async fn test_mcp_tools_list_returns_nine_tools() {
     let state = test_state();
     let key = create_key(&state).await;
     let response = mcp_request(&state, Some(&key), "tools/list", json!({}), None, &[]).await;
     assert_eq!(response.status(), StatusCode::OK);
     let value = body_to_json(response.into_body()).await;
     let tools = value["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
@@ -164,8 +164,14 @@ async fn test_mcp_tools_list_returns_seven_tools() {
             "delete_post",
             "schedule_post",
             "calendar",
+            "format_content",
+            "publish",
         ]
     );
+    for tool in tools {
+        let schema = tool["inputSchema"].as_object().expect("inputSchema object");
+        assert!(!schema.is_empty(), "inputSchema must not be empty");
+    }
 }
 
 #[tokio::test]
@@ -403,4 +409,162 @@ async fn test_rest_health_and_agent_posts_still_answer() {
     assert_eq!(posts.status(), StatusCode::OK);
     let value = body_to_json(posts.into_body()).await;
     assert_eq!(value["count"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// Format + publish parity with the /agent routes
+// ---------------------------------------------------------------------------
+
+/// POST to an `/agent/*` route through the same full router the MCP surface
+/// uses, so parity assertions compare identical production wiring.
+async fn agent_request(
+    state: &Arc<AppState>,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+) -> axum::response::Response {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("authorization", format!("Bearer {key}"));
+    let body = match body {
+        Some(value) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&value).expect("json"))
+        }
+        None => Body::empty(),
+    };
+    test_router(state)
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("response")
+}
+
+#[tokio::test]
+async fn test_mcp_format_content_matches_agent_route() {
+    let state = test_state();
+    let key = create_key(&state).await;
+
+    let created = tool_call(
+        &state,
+        &key,
+        "create_draft",
+        json!({ "title": "MCP format", "body": "Format this body", "tags": ["mcp"] }),
+    )
+    .await;
+    let created = body_to_json(created.into_body()).await;
+    let id = created["result"]["structuredContent"]["id"]
+        .as_str()
+        .expect("created id")
+        .to_string();
+
+    let args = json!({
+        "id": id,
+        "platform": "twitter",
+        "include_call_to_action": true
+    });
+
+    let mcp_response = tool_call(&state, &key, "format_content", args.clone()).await;
+    assert_eq!(mcp_response.status(), StatusCode::OK);
+    let mcp_value = body_to_json(mcp_response.into_body()).await;
+    assert!(mcp_value["result"]["isError"].is_null());
+    let mcp_body = mcp_value["result"]["structuredContent"].clone();
+
+    let agent_response = agent_request(
+        &state,
+        &format!("/agent/posts/{id}/format"),
+        &key,
+        Some(args),
+    )
+    .await;
+    assert_eq!(agent_response.status(), StatusCode::CREATED);
+    let agent_body = body_to_json(agent_response.into_body()).await;
+
+    let mut mcp_cmp = mcp_body;
+    let mut agent_cmp = agent_body;
+    mcp_cmp.as_object_mut().unwrap().remove("formatted_at");
+    agent_cmp.as_object_mut().unwrap().remove("formatted_at");
+    assert_eq!(mcp_cmp, agent_cmp);
+}
+
+#[tokio::test]
+async fn test_mcp_publish_matches_agent_route() {
+    let state = test_state(); // Iris at 127.0.0.1:1 — unreachable by construction
+    let key = create_key(&state).await;
+
+    let created = tool_call(
+        &state,
+        &key,
+        "create_draft",
+        json!({ "title": "MCP publish", "body": "Publish this body" }),
+    )
+    .await;
+    let created = body_to_json(created.into_body()).await;
+    let id = created["result"]["structuredContent"]["id"]
+        .as_str()
+        .expect("created id")
+        .to_string();
+
+    let args = json!({ "id": id, "platform": "twitter" });
+
+    let mcp_response = tool_call(&state, &key, "publish", args).await;
+    assert_eq!(mcp_response.status(), StatusCode::OK);
+    let mcp_value = body_to_json(mcp_response.into_body()).await;
+    assert!(mcp_value["result"]["isError"].is_null());
+    let mcp_body = mcp_value["result"]["structuredContent"].clone();
+    assert_eq!(mcp_body["status"], "partial");
+
+    let agent_response = agent_request(
+        &state,
+        &format!("/agent/posts/{id}/publish?platform=twitter"),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(agent_response.status(), StatusCode::OK);
+    let agent_body = body_to_json(agent_response.into_body()).await;
+    assert_eq!(mcp_body, agent_body);
+}
+
+#[tokio::test]
+async fn test_mcp_format_and_publish_invalid_arguments_keep_error_text() {
+    let state = test_state();
+    let key = create_key(&state).await;
+
+    let created = tool_call(
+        &state,
+        &key,
+        "create_draft",
+        json!({ "title": "Bad args", "body": "Body" }),
+    )
+    .await;
+    let created = body_to_json(created.into_body()).await;
+    let id = created["result"]["structuredContent"]["id"]
+        .as_str()
+        .expect("created id")
+        .to_string();
+
+    // Missing required `platform`.
+    let response = tool_call(&state, &key, "format_content", json!({ "id": id })).await;
+    let value = body_to_json(response.into_body()).await;
+    assert_eq!(value["result"]["isError"], true);
+    let text = value["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        text.starts_with("invalid tool arguments:"),
+        "unexpected error text: {text}"
+    );
+
+    // Wrong type for `platform`.
+    let response = tool_call(&state, &key, "publish", json!({ "id": id, "platform": 5 })).await;
+    let value = body_to_json(response.into_body()).await;
+    assert_eq!(value["result"]["isError"], true);
+    let text = value["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        text.starts_with("invalid tool arguments:"),
+        "unexpected error text: {text}"
+    );
 }

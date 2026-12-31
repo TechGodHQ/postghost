@@ -67,6 +67,29 @@ async fn send(
     router.oneshot(b.body(body).unwrap()).await.unwrap()
 }
 
+/// Fire a single authenticated request through a fresh full router.
+async fn send_authed(
+    state: Arc<api::AppState>,
+    method: &str,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+) -> axum::response::Response {
+    let router = test_router(state);
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {key}"));
+    let body = match body {
+        Some(v) => {
+            b = b.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&v).unwrap())
+        }
+        None => Body::empty(),
+    };
+    router.oneshot(b.body(body).unwrap()).await.unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // Health
 // ---------------------------------------------------------------------------
@@ -589,4 +612,94 @@ async fn test_list_schedule_after_create() {
     assert_eq!(items[0]["content_id"], content_id);
     assert_eq!(items[0]["platform"], "twitter");
     assert_eq!(items[0]["status"], "pending");
+}
+
+// ---------------------------------------------------------------------------
+// Agent surface parity: format
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_agent_format_matches_rest_and_persists() {
+    let state = test_state();
+
+    // Agent API key for the /agent route.
+    let key_resp = send(
+        state.clone(),
+        "POST",
+        "/api/v1/keys",
+        Some(json!({ "name": "format-parity" })),
+    )
+    .await;
+    assert_eq!(key_resp.status(), StatusCode::CREATED);
+    let key = body_to_json(key_resp.into_body()).await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Source content with a tag so the formatter appends a hashtag.
+    let create_resp = send(
+        state.clone(),
+        "POST",
+        "/api/v1/content",
+        Some(json!({
+            "title": "Format Me",
+            "body": "Ship the agent loop",
+            "tags": ["rust"],
+        })),
+    )
+    .await;
+    let content_id = body_to_json(create_resp.into_body()).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let format_body = json!({ "platform": "twitter", "include_call_to_action": true });
+
+    let rest_resp = send(
+        state.clone(),
+        "POST",
+        &format!("/api/v1/content/{}/format", content_id),
+        Some(format_body.clone()),
+    )
+    .await;
+    assert_eq!(rest_resp.status(), StatusCode::CREATED);
+    let rest_value = body_to_json(rest_resp.into_body()).await;
+
+    let agent_resp = send_authed(
+        state.clone(),
+        "POST",
+        &format!("/agent/posts/{}/format", content_id),
+        &key,
+        Some(format_body),
+    )
+    .await;
+    assert_eq!(agent_resp.status(), StatusCode::CREATED);
+    let agent_value = body_to_json(agent_resp.into_body()).await;
+
+    // Same status and JSON body; `formatted_at` is the one call-specific field.
+    let mut rest_cmp = rest_value.clone();
+    let mut agent_cmp = agent_value.clone();
+    rest_cmp.as_object_mut().unwrap().remove("formatted_at");
+    agent_cmp.as_object_mut().unwrap().remove("formatted_at");
+    assert_eq!(rest_cmp, agent_cmp);
+    assert!(rest_value["formatted_at"].is_string());
+    assert!(agent_value["formatted_at"].is_string());
+    assert_eq!(rest_value["content_id"], content_id);
+
+    // The agent formatting call persisted a variant visible on GET.
+    let get_resp = send_authed(
+        state,
+        "GET",
+        &format!("/agent/posts/{}", content_id),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let post = body_to_json(get_resp.into_body()).await;
+    let variants = post["variants"].as_array().expect("variants");
+    assert!(variants.iter().any(|variant| {
+        variant["platform"] == "twitter"
+            && variant["formatted_text"] == agent_value["formatted_text"]
+    }));
 }
